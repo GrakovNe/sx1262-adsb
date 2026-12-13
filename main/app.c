@@ -9,6 +9,7 @@
 #include "display.h"
 #include "storage.h"
 #include "tuning.h"
+#include "wifi_console.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "driver/gpio.h"
@@ -266,46 +267,53 @@ static void button(void) {
 }
 
 /* USB stays useful in the field without a Python REPL. Commands are lines.
- * An imported card retains its old boot and time, so it appears as saved. */
+ * An imported card retains its old boot and time, so it appears as saved.
+ * The Wi-Fi bridge feeds the very same lines through wifi_console_read. */
+static char cmd[1536];
+static size_t cmd_used;
+static bool cmd_overlong;
+
+static void console_command(const char *line, bool screen_ok) {
+    if (!strcmp(line,"dump") && mounted) storage_dump();
+    else if (!strcmp(line,"screen")) display_dump();
+    else if (!strncmp(line,"key ",4)) {
+        const char *key=line+4;
+        if (!strcmp(key,"tap")) handle_key(KEY_TAP);
+        if (!strcmp(key,"hold")) handle_key(KEY_HOLD);
+        if (!strcmp(key,"double")) handle_key(KEY_DOUBLE);
+    }
+    else if (!strcmp(line,"status"))
+        printf("SXSTATUS %08"PRIx32" ready=%u bursts=%u polls=%u queue_peak=%u queue_full=%u filtered=%u idle_polls=%u "
+               "rearm_max_us=%u retries=%u deferred_drops=%u log=%u oled=%u dial=%u saved=%u menu=%u scope_cols=%u scope_samples=%u rssi_code=%d peak_code=%d scope_hits=%u wave_block=%u zoom=%u decoder_ram=%s\n",boot_id,atomic_load(&ready),
+               atomic_load(&bursts),atomic_load(&polls),atomic_load(&high_water),atomic_load(&full_queue),atomic_load(&filtered),atomic_load(&idle_polls),
+               atomic_load(&max_rearm_us),atomic_load(&restarts),atomic_load(&deferred),mounted,screen_ok,atomic_load(&applied_hz),
+               (unsigned)saved_hz,menu.open,menu.open?view.columns:0,menu.open?view.samples:0,
+               menu.open?view.level:-1,menu.open?view.strongest:-1,menu.open?view.triggers:0,
+               menu.open?(unsigned)view.block:0,menu.open && view.zoom,
+               decoder_workspace_internal()?"internal":"psram");
+    else if (!strncmp(line,"import ",7) && mounted) {
+        bool ok=storage_import(line+7);
+        puts(ok?"SXIMPORT OK":"SXIMPORT ERROR");
+    }
+}
+
+static void console_char(char ch, bool screen_ok) {
+    if (ch!='\r' && ch!='\n') {
+        if (cmd_used+1<sizeof(cmd)) cmd[cmd_used++]=ch;
+        else cmd_overlong=true;
+        return;
+    }
+    cmd[cmd_used]=0;
+    if (!cmd_overlong && cmd_used) console_command(cmd,screen_ok);
+    cmd_used=0; cmd_overlong=false;
+}
+
 static void console(bool screen_ok) {
-    static char line[1536];
-    static size_t used;
-    static bool overlong;
     char buffer[128];
     int n=read(STDIN_FILENO,buffer,sizeof(buffer));
-    for (int i=0; i<n; i++) {
-        char ch=buffer[i];
-        if (ch!='\r' && ch!='\n') {
-            if (used+1<sizeof(line)) line[used++]=ch;
-            else overlong=true;
-            continue;
-        }
-        line[used]=0;
-        if (!overlong && used) {
-            if (!strcmp(line,"dump") && mounted) storage_dump();
-            else if (!strcmp(line,"screen")) display_dump();
-            else if (!strncmp(line,"key ",4)) {
-                const char *key=line+4;
-                if (!strcmp(key,"tap")) handle_key(KEY_TAP);
-                if (!strcmp(key,"hold")) handle_key(KEY_HOLD);
-                if (!strcmp(key,"double")) handle_key(KEY_DOUBLE);
-            }
-            else if (!strcmp(line,"status"))
-                printf("SXSTATUS %08"PRIx32" ready=%u bursts=%u polls=%u queue_peak=%u queue_full=%u filtered=%u idle_polls=%u "
-                       "rearm_max_us=%u retries=%u deferred_drops=%u log=%u oled=%u dial=%u saved=%u menu=%u scope_cols=%u scope_samples=%u rssi_code=%d peak_code=%d scope_hits=%u wave_block=%u zoom=%u decoder_ram=%s\n",boot_id,atomic_load(&ready),
-                       atomic_load(&bursts),atomic_load(&polls),atomic_load(&high_water),atomic_load(&full_queue),atomic_load(&filtered),atomic_load(&idle_polls),
-                       atomic_load(&max_rearm_us),atomic_load(&restarts),atomic_load(&deferred),mounted,screen_ok,atomic_load(&applied_hz),
-                       (unsigned)saved_hz,menu.open,menu.open?view.columns:0,menu.open?view.samples:0,
-                       menu.open?view.level:-1,menu.open?view.strongest:-1,menu.open?view.triggers:0,
-                       menu.open?(unsigned)view.block:0,menu.open && view.zoom,
-                       decoder_workspace_internal()?"internal":"psram");
-            else if (!strncmp(line,"import ",7) && mounted) {
-                bool ok=storage_import(line+7);
-                puts(ok?"SXIMPORT OK":"SXIMPORT ERROR");
-            }
-        }
-        used=0; overlong=false;
-    }
+    for (int i=0; i<n; i++) console_char(buffer[i],screen_ok);
+    n=(int)wifi_console_read(buffer,sizeof(buffer));
+    for (int i=0; i<n; i++) console_char(buffer[i],screen_ok);
 }
 
 static void field_task(void *unused) {
@@ -402,4 +410,5 @@ void app_main(void) {
                     ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(radio_task,"radio",8192,NULL,8,NULL,0)==pdPASS
                     ? ESP_OK : ESP_ERR_NO_MEM);
+    wifi_console_init();
 }
