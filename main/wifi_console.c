@@ -1,10 +1,11 @@
-/* A Wi-Fi door into the field console: a softAP plus one small TCP server.
- * A phone or laptop joins the same command lines the USB cable feeds and
- * watches every SX line the console prints. The bridge task runs on core 1
- * below the decoder and the Wi-Fi driver task is pinned there too, so the
- * 250 us radio polling on core 0 keeps its processor. Output is duplicated
- * at link time: --wrap=printf and --wrap=puts route every printed call
- * through the wrappers at the bottom of this file. */
+/* A Wi-Fi door into the field console: a softAP, a station uplink to the
+ * home network, and one small TCP server reachable through either. A phone
+ * or laptop joins the same command lines the USB cable feeds and watches
+ * every SX line the console prints. The bridge task runs on core 1 below
+ * the decoder and the Wi-Fi driver task is pinned there too, so the 250 us
+ * radio polling on core 0 keeps its processor. Output is duplicated at link
+ * time: --wrap=printf and --wrap=puts route every printed call through the
+ * wrappers at the bottom of this file. */
 #include "wifi_console.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
@@ -29,6 +30,10 @@ enum { AP_CHANNEL=1, TCP_PORT=3333, MAX_CLIENTS=4, RING=512, STACK=10240, LINE=2
 
 static const char ap_ssid[]="T3S3-ADSB";
 static const char ap_pass[]="CHANGEME_AP_PASS"; /* WPA2 requires at least 8 characters. */
+/* The station uplink: at home the board also joins the local network, so a
+ * laptop on the LAN reaches the console without switching to the softAP. */
+static const char sta_ssid[]="CHANGEME_STA_SSID";
+static const char sta_pass[]="CHANGEME_STA_PASS";
 
 /* One writer (the bridge task), one reader (the field task). */
 static char ring[RING];
@@ -36,6 +41,19 @@ static atomic_size_t ring_head, ring_tail;
 static atomic_bool bridge_up;
 static SemaphoreHandle_t clients_lock;
 static int clients[MAX_CLIENTS];
+/* Station uplink state, shared between the event task and the bridge task.
+ * The retry stamp is 0 when no reconnect is pending. */
+static esp_netif_t *sta_netif;
+static atomic_uint sta_retry_at;
+static atomic_uint send_fails, send_eagain;
+
+/* Runs on the event loop task, whose stack is small: connect, note a
+ * dropped station link for a later retry, and never print from here. */
+static void wifi_event(void *unused, esp_event_base_t base, int32_t id, void *data) {
+    if (base==WIFI_EVENT && id==WIFI_EVENT_STA_START) esp_wifi_connect();
+    else if (base==WIFI_EVENT && id==WIFI_EVENT_STA_DISCONNECTED)
+        atomic_store(&sta_retry_at,(uint32_t)(xTaskGetTickCount()+5*configTICK_RATE_HZ));
+}
 
 static void ring_write(const char *data, size_t n) {
     for (size_t i=0; i<n; i++) {
@@ -59,12 +77,16 @@ size_t wifi_console_read(char *out, size_t max) {
 }
 
 /* Best effort: one non-blocking send per client. A client that falls behind
- * loses chunks instead of stalling whichever task printed them. */
+ * loses chunks instead of stalling whichever task printed them. Failures are
+ * counted, not logged: the bridge task reports them on its own schedule. */
 void wifi_console_tee(const char *data, size_t n) {
     if (!atomic_load(&bridge_up) || !n) return;
     xSemaphoreTake(clients_lock,portMAX_DELAY);
     for (int i=0; i<MAX_CLIENTS; i++)
-        if (clients[i]>=0) send(clients[i],data,n,MSG_DONTWAIT);
+        if (clients[i]>=0 && send(clients[i],data,n,MSG_DONTWAIT)<0) {
+            atomic_fetch_add(&send_fails,1);
+            if (errno==EAGAIN || errno==EWOULDBLOCK) atomic_fetch_add(&send_eagain,1);
+        }
     xSemaphoreGive(clients_lock);
 }
 
@@ -90,6 +112,9 @@ static void wifi_bridge(void *unused) {
     esp_err_t err=esp_netif_init();
     if (err==ESP_OK) err=esp_event_loop_create_default();
     if (err==ESP_OK) netif=esp_netif_create_default_wifi_ap();
+    if (err==ESP_OK) sta_netif=esp_netif_create_default_wifi_sta();
+    if (err==ESP_OK) err=esp_event_handler_instance_register(
+                            WIFI_EVENT,ESP_EVENT_ANY_ID,&wifi_event,NULL,NULL);
     if (err==ESP_OK) err=esp_wifi_init(&cfg);
     if (err==ESP_OK) {
         strncpy((char*)wc.ap.ssid,ap_ssid,sizeof(wc.ap.ssid));
@@ -98,10 +123,22 @@ static void wifi_bridge(void *unused) {
         wc.ap.channel=AP_CHANNEL;
         wc.ap.max_connection=MAX_CLIENTS;
         wc.ap.authmode=WIFI_AUTH_WPA2_PSK;
-        err=esp_wifi_set_mode(WIFI_MODE_AP);
+        err=esp_wifi_set_mode(WIFI_MODE_APSTA);
     }
     if (err==ESP_OK) err=esp_wifi_set_config(WIFI_IF_AP,&wc);
+    if (err==ESP_OK) {
+        wifi_config_t sc={0};
+        strncpy((char*)sc.sta.ssid,sta_ssid,sizeof(sc.sta.ssid));
+        strncpy((char*)sc.sta.password,sta_pass,sizeof(sc.sta.password));
+        err=esp_wifi_set_config(WIFI_IF_STA,&sc);
+    }
     if (err==ESP_OK) err=esp_wifi_start();
+    if (err!=ESP_OK) {
+        /* No room for both interfaces at once? Fall back to the field AP. */
+        printf("SXWIFI apsta %s, falling back to ap only\n",esp_err_to_name(err));
+        esp_wifi_set_mode(WIFI_MODE_AP);
+        err=esp_wifi_start();
+    }
     int server=err==ESP_OK ? socket(AF_INET,SOCK_STREAM,IPPROTO_TCP) : -1;
     if (server>=0) {
         int on=1;
@@ -127,7 +164,36 @@ static void wifi_bridge(void *unused) {
     printf("SXWIFI %s port=%d ip=%u.%u.%u.%u heap=%"PRIu32"\n",ap_ssid,TCP_PORT,
            (unsigned)(ip&0xff),(unsigned)((ip>>8)&0xff),(unsigned)((ip>>16)&0xff),
            (unsigned)((ip>>24)&0xff),heap);
+    uint32_t seen_ip=0, last_fails=0;
+    TickType_t next_diag=xTaskGetTickCount()+30*configTICK_RATE_HZ;
     while (true) {
+        /* Station bookkeeping: report the LAN address when it appears or
+         * vanishes, nudge a link that dropped, and own up to tee losses. */
+        if (sta_netif) {
+            esp_netif_ip_info_t si;
+            if (esp_netif_get_ip_info(sta_netif,&si)==ESP_OK && si.ip.addr!=seen_ip) {
+                seen_ip=si.ip.addr;
+                printf("SXWIFI sta %s ip=%u.%u.%u.%u\n",sta_ssid,
+                       (unsigned)(seen_ip&0xff),(unsigned)((seen_ip>>8)&0xff),
+                       (unsigned)((seen_ip>>16)&0xff),(unsigned)((seen_ip>>24)&0xff));
+            }
+        }
+        uint32_t retry=atomic_load(&sta_retry_at);
+        if (retry && (int32_t)(xTaskGetTickCount()-retry)>=0) {
+            atomic_store(&sta_retry_at,0);
+            esp_wifi_connect();
+        }
+        if ((int32_t)(xTaskGetTickCount()-next_diag)>=0) {
+            next_diag=xTaskGetTickCount()+30*configTICK_RATE_HZ;
+            uint32_t fails=atomic_load(&send_fails);
+            if (fails!=last_fails) {
+                last_fails=fails;
+                int nc=0;
+                for (int i=0; i<MAX_CLIENTS; i++) if (clients[i]>=0) nc++;
+                printf("SXWIFI sendfail total=%u eagain=%u clients=%d\n",
+                       (unsigned)fails,(unsigned)atomic_load(&send_eagain),nc);
+            }
+        }
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(server,&rfds);
