@@ -7,6 +7,7 @@
  * time: --wrap=printf and --wrap=puts route every printed call through the
  * wrappers at the bottom of this file. */
 #include "wifi_console.h"
+#include "sdkconfig.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -28,12 +29,14 @@
  * is the measured appetite of that chain, 4K overflowed during bring-up. */
 enum { AP_CHANNEL=1, TCP_PORT=3333, MAX_CLIENTS=4, RING=512, STACK=10240, LINE=2048 };
 
-static const char ap_ssid[]="T3S3-ADSB";
-static const char ap_pass[]="CHANGEME_AP_PASS"; /* WPA2 requires at least 8 characters. */
+/* Wi-Fi identity lives in Kconfig (main/Kconfig.projbuild): set it via
+ * `idf.py menuconfig` or sdkconfig.defaults, no source edits needed. */
+static const char ap_ssid[]=CONFIG_ADSB_WIFI_AP_SSID;
+static const char ap_pass[]=CONFIG_ADSB_WIFI_AP_PASS; /* WPA2 requires at least 8 characters. */
 /* The station uplink: at home the board also joins the local network, so a
  * laptop on the LAN reaches the console without switching to the softAP. */
-static const char sta_ssid[]="CHANGEME_STA_SSID";
-static const char sta_pass[]="CHANGEME_STA_PASS";
+static const char sta_ssid[]=CONFIG_ADSB_WIFI_STA_SSID;
+static const char sta_pass[]=CONFIG_ADSB_WIFI_STA_PASS;
 
 /* One writer (the bridge task), one reader (the field task). */
 static char ring[RING];
@@ -50,7 +53,9 @@ static atomic_uint send_fails, send_eagain;
 /* Runs on the event loop task, whose stack is small: connect, note a
  * dropped station link for a later retry, and never print from here. */
 static void wifi_event(void *unused, esp_event_base_t base, int32_t id, void *data) {
-    if (base==WIFI_EVENT && id==WIFI_EVENT_STA_START) esp_wifi_connect();
+    if (base==WIFI_EVENT && id==WIFI_EVENT_STA_START) {
+        if (sta_ssid[0]) esp_wifi_connect(); /* empty config = station uplink off */
+    }
     else if (base==WIFI_EVENT && id==WIFI_EVENT_STA_DISCONNECTED)
         atomic_store(&sta_retry_at,(uint32_t)(xTaskGetTickCount()+5*configTICK_RATE_HZ));
 }

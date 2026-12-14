@@ -1,0 +1,30 @@
+menu "Pocket ADS-B Wi-Fi"
+
+    config ADSB_WIFI_AP_SSID
+        string "SoftAP SSID"
+        default "T3S3-ADSB"
+        help
+            Network name the receiver broadcasts as its fallback access point.
+            A phone in the field joins this to reach the console.
+
+    config ADSB_WIFI_AP_PASS
+        string "SoftAP password"
+        default "CHANGEME_AP_PASS"
+        help
+            WPA2 passphrase for the SoftAP. WPA2 requires at least 8 characters.
+
+    config ADSB_WIFI_STA_SSID
+        string "Home network SSID"
+        default "CHANGEME_STA_SSID"
+        help
+            Station uplink: the home network the board joins so a laptop or
+            phone already on the LAN can reach the console without switching
+            to the SoftAP. Leave empty to disable the station uplink.
+
+    config ADSB_WIFI_STA_PASS
+        string "Home network password"
+        default "CHANGEME_STA_PASS"
+        help
+            Passphrase for the home network named above.
+
+endmenu
